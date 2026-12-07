@@ -102,7 +102,7 @@ jobs:
             echo "❌ go vet failed: run it locally, as its output stays private" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          if ! sudo env "PATH=$PATH" go test ./... > "$RUNNER_TEMP/tests" 2>&1; then
+          if ! sudo env "PATH=$(dirname "$(command -v go)"):/usr/sbin:/usr/bin:/sbin:/bin" go test ./... > "$RUNNER_TEMP/tests" 2>&1; then
             { echo "❌ Tests failed, and nothing was released:"; grep -oE '^ *--- FAIL: [A-Za-z0-9_]+' "$RUNNER_TEMP/tests" | sort -u || true; } | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
