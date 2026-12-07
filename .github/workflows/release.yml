@@ -1,65 +1,199 @@
-name: release
+name: Release
 
 on:
-  schedule:
-    - cron: "*/30 * * * *"
   workflow_dispatch:
     inputs:
-      tag:
-        description: offload tag to build (default the newest v* tag)
+      version:
+        description: Version, such as v0.19.0 (empty = the next patch version)
         required: false
+      urgent:
+        description: Skip the tests, and have machines install it without waiting for a quiet moment
+        type: boolean
+        default: false
+      new_protocol:
+        description: This release changes the runner protocol, and I'll move the gateway and machines by hand
+        type: boolean
+        default: false
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: release
   cancel-in-progress: false
 
+env:
+  SOURCE: git@github.com:warmrack/cli.git
+
+# The source is private and these logs are public: never print its code or its tests' output.
 jobs:
-  release:
+  check:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.pick.outputs.commit }}
+      version: ${{ steps.pick.outputs.version }}
     steps:
-      - name: Find the newest offload tag
-        id: tag
+      - name: Pick the version and check the protocol
+        id: pick
         env:
           DEPLOY_KEY: ${{ secrets.OFFLOAD_DEPLOY_KEY }}
-          GH_TOKEN: ${{ github.token }}
-          WANT: ${{ inputs.tag }}
+          WANT: ${{ inputs.version }}
+          NEW_PROTOCOL: ${{ inputs.new_protocol }}
+        run: |
+          fail() { echo "::error::$1"; echo "❌ $1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          install -m 700 -d ~/.ssh
+          (umask 077; printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/source)
+          curl -fsS https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/source -o IdentitiesOnly=yes"
+          git clone --quiet --branch master "$SOURCE" source
+          rm -f ~/.ssh/source
+          cd source
+          commit=$(git rev-parse HEAD)
+          newest=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          version=${WANT:-${newest%.*}.$((${newest##*.} + 1))}
+          [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "The version must look like v1.2.3."
+          if tagged=$(git rev-parse -q --verify "refs/tags/$version^{commit}"); then
+            [ "$tagged" = "$commit" ] || fail "$version is already the tag of another commit."
+          elif [ "$(printf '%s\n' "$newest" "$version" | sort -V | tail -1)" != "$version" ]; then
+            fail "$version is older than $newest, so nothing would install it."
+          fi
+          proto=$(sed -nE 's/^const Proto = ([0-9]+)$/\1/p' internal/api/api.go)
+          curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/manifest.json" -o ../latest.json
+          was=$(jq -r .proto ../latest.json)
+          [ -n "$proto" ] || fail "Couldn't read the protocol version from the source."
+          if [ "$proto" != "$was" ] && [ "$NEW_PROTOCOL" != true ]; then
+            fail "This changes the runner protocol ($was to $proto). It would install nowhere by itself, and moving a machine by hand stops its running work. Nothing was tagged. To go on, start this again with new_protocol."
+          fi
+          if [ "$proto" = "$was" ] && [ "$NEW_PROTOCOL" = true ]; then
+            fail "The protocol is still $proto: start this again without new_protocol."
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "✅ $version from ${commit:0:7}, protocol $proto" >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    needs: check
+    if: ${{ !inputs.urgent }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - &source
+        name: Get the source
+        env:
+          DEPLOY_KEY: ${{ secrets.OFFLOAD_DEPLOY_KEY }}
+          COMMIT: ${{ needs.check.outputs.commit }}
         run: |
           install -m 700 -d ~/.ssh
-          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/offload && chmod 600 ~/.ssh/offload
-          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
-          export GIT_SSH_COMMAND="ssh -i ~/.ssh/offload -o IdentitiesOnly=yes"
-          tag=${WANT:-$(git ls-remote --tags --refs git@github.com:warmrack/offload.git 'v*' | sed 's|.*refs/tags/||' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)}
-          [ -n "$tag" ] || { echo "no v* tags yet"; echo "build=false" >> "$GITHUB_OUTPUT"; exit 0; }
-          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "$tag is already released"; echo "build=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "building $tag"; echo "build=true" >> "$GITHUB_OUTPUT"; echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Check out offload at the tag
-        if: steps.tag.outputs.build == 'true'
-        env:
-          TAG: ${{ steps.tag.outputs.tag }}
-        run: |
-          export GIT_SSH_COMMAND="ssh -i ~/.ssh/offload -o IdentitiesOnly=yes"
-          git clone --quiet --depth 1 --branch "$TAG" git@github.com:warmrack/offload.git offload
-      - uses: actions/setup-go@v5
-        if: steps.tag.outputs.build == 'true'
+          (umask 077; printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/source)
+          curl -fsS https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/source -o IdentitiesOnly=yes"
+          git clone --quiet --branch master "$SOURCE" source
+          rm -f ~/.ssh/source
+          git -C source checkout --quiet "$COMMIT"
+      - &go
+        uses: actions/setup-go@v5
         with:
-          go-version-file: offload/go.mod
+          go-version-file: source/go.mod
           cache: false
-      - name: Build, sign and publish
-        if: steps.tag.outputs.build == 'true'
+      - name: Vet and test
+        working-directory: source
+        run: |
+          if ! go vet ./... > "$RUNNER_TEMP/vet" 2>&1; then
+            echo "❌ go vet failed: run it locally, as its output stays private" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if ! go test ./... > "$RUNNER_TEMP/tests" 2>&1; then
+            { echo "❌ Tests failed, and nothing was released:"; grep -oE '^ *--- FAIL: [A-Za-z0-9_]+' "$RUNNER_TEMP/tests" | sort -u || true; } | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "✅ Vet and tests" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: [check, test]
+    if: ${{ !cancelled() && needs.check.result == 'success' && (needs.test.result == 'success' || inputs.urgent && needs.test.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - *source
+      - *go
+      - name: Build and sign
+        working-directory: source
         env:
-          TAG: ${{ steps.tag.outputs.tag }}
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_URGENT: ${{ inputs.urgent }}
+        run: |
+          if ! scripts/release.sh "$VERSION" > "$RUNNER_TEMP/build" 2>&1; then
+            echo "❌ The build or signing failed, and nothing was released: run scripts/release.sh locally, as its output stays private" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - name: Tag the source
+        working-directory: source
+        env:
+          DEPLOY_KEY: ${{ secrets.OFFLOAD_DEPLOY_KEY }}
+        run: |
+          (umask 077; printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/source)
+          trap 'rm -f ~/.ssh/source' EXIT
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/source -o IdentitiesOnly=yes"
+          git rev-parse -q --verify "refs/tags/$VERSION" > /dev/null || git tag "$VERSION"
+          git push --quiet origin "refs/tags/$VERSION"
+      - name: Publish
+        env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cd offload
-          scripts/release.sh "$TAG"
-          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "offload $TAG" --notes "offload $TAG. Install: curl -fsSL https://warmrack.dev/install.sh | sh" dist/*
-      - name: Forget the deploy key
-        if: always()
-        run: rm -f ~/.ssh/offload
+          gh release create "$VERSION" -R "$GITHUB_REPOSITORY" --title "warmrack $VERSION" --notes "Install: curl -fsSL https://warmrack.dev/install.sh | sh" source/dist/*
+          echo "✅ Built, signed, tagged and published" >> "$GITHUB_STEP_SUMMARY"
+
+  rollout:
+    needs: [check, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && !inputs.new_protocol }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Wait for the gateway and the machines
+        run: |
+          fail() { echo "::error::$1"; echo "❌ $1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          end=$((SECONDS + 90 * 60)) shown=
+          while [ "$SECONDS" -lt "$end" ]; do
+            now=$(curl -fsS -m 10 https://api.warmrack.dev/api/public/release 2> /dev/null || echo '{}')
+            [ "$now" = "$shown" ] || { shown=$now; echo "$(date +%T) $now"; }
+            if jq -e --arg v "$VERSION" '.version == $v and .stopped' <<< "$now" > /dev/null; then
+              fail "A machine didn't come back well with $VERSION, so no other machine gets it. Fix it and release again: $now"
+            fi
+            if jq -e --arg v "$VERSION" '.version == $v and (.updating | not) and (.machines | keys) == [$v]' <<< "$now" > /dev/null; then
+              echo "✅ The gateway and all machines that answer run $VERSION ($(jq -r '"\(.machines | add) updated, \(.unreachable) unreachable"' <<< "$now"))" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 15
+          done
+          fail "$VERSION is published, but not everywhere after 90 minutes. The last answer: $shown"
+
+  job:
+    needs: [check, rollout]
+    if: ${{ !cancelled() && needs.rollout.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Run a tiny job on warmrack
+        env:
+          KEY: ${{ secrets.SMOKE_API_KEY }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "➖ No job was run: SMOKE_API_KEY isn't set" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          curl -fsSL -o warmrack "https://github.com/$GITHUB_REPOSITORY/releases/download/$VERSION/offload-linux-amd64"
+          chmod +x warmrack
+          ./warmrack login --key "$KEY" > /dev/null
+          if ! ./warmrack run --no-sync -- true > /dev/null 2>&1; then
+            echo "::error::$VERSION is live, but a tiny job failed on it"
+            echo "❌ A tiny job failed on warmrack" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "✅ A tiny job ran on warmrack" >> "$GITHUB_STEP_SUMMARY"
