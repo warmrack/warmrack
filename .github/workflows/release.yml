@@ -14,11 +14,18 @@ on:
         description: This release changes the runner protocol, and I'll move the gateway and machines by hand
         type: boolean
         default: false
+      candidate:
+        description: Test and sign a draft for a rehearsal
+        type: boolean
+        default: false
+      expected_source_sha:
+        description: Full warmrack/cli master SHA (required for a candidate)
+        required: false
 
 permissions: {}
 
 concurrency:
-  group: release
+  group: ${{ inputs.candidate && 'release-candidate' || 'release' }}
   cancel-in-progress: false
 
 env:
@@ -39,8 +46,17 @@ jobs:
           DEPLOY_KEY: ${{ secrets.OFFLOAD_DEPLOY_KEY }}
           WANT: ${{ inputs.version }}
           NEW_PROTOCOL: ${{ inputs.new_protocol }}
+          CANDIDATE: ${{ inputs.candidate }}
+          EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
+          URGENT: ${{ inputs.urgent }}
         run: |
           fail() { echo "::error::$1"; echo "❌ $1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          if [ "$CANDIDATE" = true ]; then
+            [[ $EXPECTED_SOURCE_SHA =~ ^[0-9a-f]{40}$ ]] || fail "A candidate requires the full warmrack/cli master SHA."
+            [[ -z $WANT && $URGENT != true && $NEW_PROTOCOL != true ]] || fail "A candidate uses the live protocol and version. Clear version, urgent and new_protocol."
+          elif [ -n "$EXPECTED_SOURCE_SHA" ]; then
+            fail "Select candidate when providing an expected source SHA."
+          fi
           install -m 700 -d ~/.ssh
           (umask 077; printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/source)
           curl -fsS https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' > ~/.ssh/known_hosts
@@ -49,23 +65,35 @@ jobs:
           rm -f ~/.ssh/source
           cd source
           commit=$(git rev-parse HEAD)
-          newest=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
-          version=${WANT:-${newest%.*}.$((${newest##*.} + 1))}
-          [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "The version must look like v1.2.3."
-          if tagged=$(git rev-parse -q --verify "refs/tags/$version^{commit}"); then
-            [ "$tagged" = "$commit" ] || fail "$version is already the tag of another commit."
-          elif [ "$(printf '%s\n' "$newest" "$version" | sort -V | tail -1)" != "$version" ]; then
-            fail "$version is older than $newest, so nothing would install it."
+          if [ "$CANDIDATE" = true ]; then
+            [ "$commit" = "$EXPECTED_SOURCE_SHA" ] || fail "Warmrack CLI master moved. Verify the new head before staging it."
+          else
+            newest=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+            version=${WANT:-${newest%.*}.$((${newest##*.} + 1))}
+            [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "The version must look like v1.2.3."
+            if tagged=$(git rev-parse -q --verify "refs/tags/$version^{commit}"); then
+              [ "$tagged" = "$commit" ] || fail "$version is already the tag of another commit."
+            elif [ "$(printf '%s\n' "$newest" "$version" | sort -V | tail -1)" != "$version" ]; then
+              fail "$version is older than $newest, so nothing would install it."
+            fi
           fi
           proto=$(sed -nE 's/^const Proto = ([0-9]+)$/\1/p' internal/api/api.go)
           curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/manifest.json" -o ../latest.json
           was=$(jq -r .proto ../latest.json)
           [ -n "$proto" ] || fail "Couldn't read the protocol version from the source."
           if [ "$proto" != "$was" ] && [ "$NEW_PROTOCOL" != true ]; then
+            if [ "$CANDIDATE" = true ]; then
+              fail "A candidate must match the live runner protocol ($was). Source uses $proto."
+            fi
             fail "This changes the runner protocol ($was to $proto). It would install nowhere by itself, and moving a machine by hand stops its running work. Nothing was tagged. To go on, start this again with new_protocol."
           fi
           if [ "$proto" = "$was" ] && [ "$NEW_PROTOCOL" = true ]; then
             fail "The protocol is still $proto: start this again without new_protocol."
+          fi
+          if [ "$CANDIDATE" = true ]; then
+            latest=$(jq -r .version ../latest.json)
+            [[ $latest =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Couldn't read the stable release version."
+            version="$latest-candidate.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
           fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -73,7 +101,7 @@ jobs:
 
   test:
     needs: check
-    if: ${{ !inputs.urgent }}
+    if: ${{ inputs.candidate || !inputs.urgent }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -110,7 +138,7 @@ jobs:
 
   publish:
     needs: [check, test]
-    if: ${{ !cancelled() && needs.check.result == 'success' && (needs.test.result == 'success' || inputs.urgent && needs.test.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.check.result == 'success' && (needs.test.result == 'success' || !inputs.candidate && inputs.urgent && needs.test.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -131,6 +159,7 @@ jobs:
             exit 1
           fi
       - name: Tag the source
+        if: ${{ !inputs.candidate }}
         working-directory: source
         env:
           DEPLOY_KEY: ${{ secrets.OFFLOAD_DEPLOY_KEY }}
@@ -141,15 +170,24 @@ jobs:
           git rev-parse -q --verify "refs/tags/$VERSION" > /dev/null || git tag "$VERSION"
           git push --quiet origin "refs/tags/$VERSION"
       - name: Publish
+        if: ${{ !inputs.candidate }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$VERSION" -R "$GITHUB_REPOSITORY" --title "warmrack $VERSION" --notes "Install: curl -fsSL https://warmrack.dev/install.sh | sh" source/dist/*
           echo "✅ Built, signed, tagged and published" >> "$GITHUB_STEP_SUMMARY"
+      - name: Save the signed draft
+        if: ${{ inputs.candidate }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+        run: |
+          draft=$(gh release create "$VERSION" -R "$GITHUB_REPOSITORY" --draft --prerelease --latest=false --target "$GITHUB_SHA" --title "Warmrack rehearsal $VERSION" --notes "Rehearsal only. Source warmrack/cli@$COMMIT. Delete this draft when the rehearsal is complete." source/dist/*)
+          echo "✅ [Signed rehearsal draft]($draft)" >> "$GITHUB_STEP_SUMMARY"
 
   rollout:
     needs: [check, publish]
-    if: ${{ !cancelled() && needs.publish.result == 'success' && !inputs.new_protocol }}
+    if: ${{ !cancelled() && needs.publish.result == 'success' && !inputs.candidate && !inputs.new_protocol }}
     runs-on: ubuntu-latest
     timeout-minutes: 100
     env:
