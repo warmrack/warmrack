@@ -14,6 +14,12 @@ on:
         description: This release changes the runner protocol, and I'll move the gateway and machines by hand
         type: boolean
         default: false
+      rehearsal_commit:
+        description: Current full private master SHA for an isolated rehearsal (empty = release)
+        required: false
+      rehearsal_recipient:
+        description: Public PEM recipient certificate for the encrypted rehearsal artifact
+        required: false
 
 permissions: {}
 
@@ -39,8 +45,16 @@ jobs:
           DEPLOY_KEY: ${{ secrets.OFFLOAD_DEPLOY_KEY }}
           WANT: ${{ inputs.version }}
           NEW_PROTOCOL: ${{ inputs.new_protocol }}
+          URGENT: ${{ inputs.urgent }}
+          REHEARSAL_COMMIT: ${{ inputs.rehearsal_commit }}
+          RECIPIENT: ${{ inputs.rehearsal_recipient }}
         run: |
           fail() { echo "::error::$1"; echo "❌ $1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          if [ -n "$REHEARSAL_COMMIT$RECIPIENT" ]; then
+            [[ "$GITHUB_REF" == refs/heads/main && "$REHEARSAL_COMMIT" =~ ^[0-9a-f]{40}$ && -n "$RECIPIENT" ]] || fail "Dispatch rehearsals from main with a full source SHA and a public recipient certificate."
+            [[ -z "$WANT" && "$NEW_PROTOCOL" != true && "$URGENT" != true ]] || fail "A rehearsal cannot use release version, urgent, or new_protocol overrides."
+            printf '%s\n' "$RECIPIENT" | openssl x509 -noout -checkend 0 >/dev/null 2>&1 || fail "The rehearsal recipient must be a valid public certificate."
+          fi
           install -m 700 -d ~/.ssh
           (umask 077; printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/source)
           curl -fsS https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' > ~/.ssh/known_hosts
@@ -49,6 +63,9 @@ jobs:
           rm -f ~/.ssh/source
           cd source
           commit=$(git rev-parse HEAD)
+          if [ -n "$REHEARSAL_COMMIT" ] && [ "$commit" != "$REHEARSAL_COMMIT" ]; then
+            fail "Private master moved. Check the new head and dispatch with the exact SHA."
+          fi
           newest=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
           version=${WANT:-${newest%.*}.$((${newest##*.} + 1))}
           [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "The version must look like v1.2.3."
@@ -66,6 +83,11 @@ jobs:
           fi
           if [ "$proto" = "$was" ] && [ "$NEW_PROTOCOL" = true ]; then
             fail "The protocol is still $proto: start this again without new_protocol."
+          fi
+          if [ -n "$REHEARSAL_COMMIT" ]; then
+            stable=$(jq -er .version ../latest.json)
+            [[ "$stable" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "The published version is not a stable semver."
+            version="$stable-rehearsal.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
           fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -110,7 +132,7 @@ jobs:
 
   publish:
     needs: [check, test]
-    if: ${{ !cancelled() && needs.check.result == 'success' && (needs.test.result == 'success' || inputs.urgent && needs.test.result == 'skipped') }}
+    if: ${{ !cancelled() && inputs.rehearsal_commit == '' && needs.check.result == 'success' && (needs.test.result == 'success' || inputs.urgent && needs.test.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -120,7 +142,8 @@ jobs:
     steps:
       - *source
       - *go
-      - name: Build and sign
+      - &build
+        name: Build and sign
         working-directory: source
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
@@ -146,6 +169,35 @@ jobs:
         run: |
           gh release create "$VERSION" -R "$GITHUB_REPOSITORY" --title "warmrack $VERSION" --notes "Install: curl -fsSL https://warmrack.dev/install.sh | sh" source/dist/*
           echo "✅ Built, signed, tagged and published" >> "$GITHUB_STEP_SUMMARY"
+
+  rehearsal:
+    needs: [check, test]
+    if: ${{ inputs.rehearsal_commit != '' && needs.test.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - *source
+      - *go
+      - *build
+      - name: Encrypt the rehearsal bundle
+        env:
+          RECIPIENT: ${{ inputs.rehearsal_recipient }}
+        run: |
+          set -o pipefail
+          cert="$RUNNER_TEMP/rehearsal-recipient.pem"
+          printf '%s\n' "$RECIPIENT" > "$cert"
+          tar -C source/dist -czf - offload-{linux,darwin}-{amd64,arm64} manifest.json manifest.json.sig |
+            openssl cms -encrypt -binary -aes-256-gcm -outform DER -recip "$cert" \
+              -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256 -out "$RUNNER_TEMP/rehearsal.cms"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ env.VERSION }}
+          path: ${{ runner.temp }}/rehearsal.cms
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
 
   rollout:
     needs: [check, publish]
