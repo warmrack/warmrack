@@ -18,13 +18,13 @@ on:
         description: Current full private master SHA for an isolated rehearsal (empty = release)
         required: false
       rehearsal_recipient:
-        description: Public PEM recipient certificate for the encrypted rehearsal artifact
+        description: Public RSA certificate in PEM format for rehearsal encryption (RSA-OAEP with SHA-256)
         required: false
 
 permissions: {}
 
 concurrency:
-  group: release
+  group: ${{ (inputs.rehearsal_commit || inputs.rehearsal_recipient) && 'rehearsal' || 'release' }}
   cancel-in-progress: false
 
 env:
@@ -53,7 +53,10 @@ jobs:
           if [ -n "$REHEARSAL_COMMIT$RECIPIENT" ]; then
             [[ "$GITHUB_REF" == refs/heads/main && "$REHEARSAL_COMMIT" =~ ^[0-9a-f]{40}$ && -n "$RECIPIENT" ]] || fail "Dispatch rehearsals from main with a full source SHA and a public recipient certificate."
             [[ -z "$WANT" && "$NEW_PROTOCOL" != true && "$URGENT" != true ]] || fail "A rehearsal cannot use release version, urgent, or new_protocol overrides."
-            printf '%s\n' "$RECIPIENT" | openssl x509 -noout -checkend 0 >/dev/null 2>&1 || fail "The rehearsal recipient must be a valid public certificate."
+            openssl x509 -noout -checkend 0 <<< "$RECIPIENT" >/dev/null 2>&1 || fail "The rehearsal recipient must be an unexpired public certificate."
+            openssl cms -encrypt -binary -aes-256-gcm -outform DER -recip /dev/stdin \
+              -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256 -in /dev/null <<< "$RECIPIENT" >/dev/null 2>&1 ||
+              fail "The rehearsal recipient must support RSA-OAEP with SHA-256."
           fi
           install -m 700 -d ~/.ssh
           (umask 077; printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/source)
@@ -78,16 +81,14 @@ jobs:
           curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/manifest.json" -o ../latest.json
           was=$(jq -r .proto ../latest.json)
           [ -n "$proto" ] || fail "Couldn't read the protocol version from the source."
-          if [ "$proto" != "$was" ] && [ "$NEW_PROTOCOL" != true ]; then
-            fail "This changes the runner protocol ($was to $proto). It would install nowhere by itself, and moving a machine by hand stops its running work. Nothing was tagged. To go on, start this again with new_protocol."
-          fi
-          if [ "$proto" = "$was" ] && [ "$NEW_PROTOCOL" = true ]; then
-            fail "The protocol is still $proto: start this again without new_protocol."
-          fi
           if [ -n "$REHEARSAL_COMMIT" ]; then
             stable=$(jq -er .version ../latest.json)
             [[ "$stable" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "The published version is not a stable semver."
             version="$stable-rehearsal.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          elif [ "$proto" != "$was" ] && [ "$NEW_PROTOCOL" != true ]; then
+            fail "This changes the runner protocol ($was to $proto). It would install nowhere by itself, and moving a machine by hand stops its running work. Nothing was tagged. To go on, start this again with new_protocol."
+          elif [ "$proto" = "$was" ] && [ "$NEW_PROTOCOL" = true ]; then
+            fail "The protocol is still $proto: start this again without new_protocol."
           fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
