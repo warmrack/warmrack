@@ -1,0 +1,40 @@
+name: Public availability
+
+on:
+  schedule:
+    - cron: '3-59/5 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: public-availability
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Check public site and API from outside Warmrack
+        shell: bash
+        run: |
+          site() {
+            curl -fsS --max-time 8 https://warmrack.dev/ -o "$RUNNER_TEMP/page" &&
+              grep -qi warmrack "$RUNNER_TEMP/page"
+          }
+          api() {
+            local status
+            status=$(curl -sS --max-time 8 -o "$RUNNER_TEMP/session" -w '%{http_code}' https://api.warmrack.dev/api/web/v1/session) &&
+              [[ "$status" == 401 ]] && jq -e '.error == "sign in again"' "$RUNNER_TEMP/session" >/dev/null
+          }
+          for attempt in 1 2 3; do
+            failed=()
+            site || failed+=(website)
+            api || failed+=(api)
+            if (( ${#failed[@]} == 0 )); then exit 0; fi
+            echo "Attempt $attempt failed for ${failed[*]}"
+            if (( attempt < 3 )); then sleep 60; fi
+          done
+          echo "::error::Public checks failed three times. Last failure for ${failed[*]}"
+          exit 1
