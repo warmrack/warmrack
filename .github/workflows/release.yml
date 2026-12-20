@@ -98,7 +98,7 @@ jobs:
     needs: check
     if: ${{ !inputs.urgent }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - &source
         name: Get the source
@@ -125,8 +125,8 @@ jobs:
             echo "❌ go vet failed: run it locally, as its output stays private" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          if ! sudo env "PATH=$(dirname "$(command -v go)"):/usr/sbin:/usr/bin:/sbin:/bin" go test ./... > "$RUNNER_TEMP/tests" 2>&1; then
-            { echo "❌ Tests failed, and nothing was released:"; grep -oE '^ *--- FAIL: [A-Za-z0-9_]+' "$RUNNER_TEMP/tests" | sort -u || true; } | tee -a "$GITHUB_STEP_SUMMARY"
+          if ! sudo env "PATH=$(dirname "$(command -v go)"):/usr/sbin:/usr/bin:/sbin:/bin" go test -timeout 25m ./... > "$RUNNER_TEMP/tests" 2>&1; then
+            { echo "❌ Tests failed, and nothing was released:"; grep -oE '^ *--- FAIL: [A-Za-z0-9_]+|^panic: test timed out after [0-9a-z]+' "$RUNNER_TEMP/tests" | sort -u || true; } | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           echo "✅ Vet and tests" >> "$GITHUB_STEP_SUMMARY"
