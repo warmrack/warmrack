@@ -1,0 +1,62 @@
+name: Outside check
+
+# Opens an issue, which GitHub emails to its assignee, when warmrack can't be reached from outside, and
+# closes it when it can. GitHub starts schedules hours late, so each run starts the next one, and the wait
+# timer of the environment "every-5-minutes" holds that one back without a runner. The schedule is only
+# there to start again after a run was lost.
+#
+# To test an outage: gh workflow run outside-check.yml -R warmrack/warmrack -f also=https://warmrack.dev/no-such-page
+# To stop: gh workflow disable outside-check.yml -R warmrack/warmrack
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      also:
+        description: One more address to check, in this run only, to test an outage
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: outside-check ${{ inputs.also }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: every-5-minutes
+      deployment: false
+    permissions:
+      actions: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ALSO: ${{ inputs.also }}
+    steps:
+      - name: Start the next check
+        if: ${{ !inputs.also }}
+        continue-on-error: true
+        run: gh workflow run outside-check.yml
+
+      - name: Check, and tell the owner once
+        env:
+          TITLE: warmrack can't be reached
+        run: |
+          down=
+          for address in https://api.warmrack.dev/api/public/release https://warmrack.dev ${ALSO:+"$ALSO"}; do
+            said=$(curl -fsSL -o /dev/null -m 15 --retry 2 --retry-delay 45 --retry-all-errors "$address" 2>&1) ||
+              down+="- $address: ${said##*$'\n'}"$'\n'
+          done
+          echo "${down:-Everything answers}"
+          issue=$(gh api "repos/$GH_REPO/issues?creator=github-actions%5Bbot%5D&per_page=100" --jq 'map(select(.title == env.TITLE))[0].number // empty')
+          if [ -n "$down" ] && [ -z "$issue" ]; then
+            gh issue create --title "$TITLE" --assignee RestartFU --body "Three tries from GitHub's network failed:
+
+          $down
+          This closes by itself when everything answers again."
+          elif [ -z "$down" ] && [ -n "$issue" ]; then
+            gh issue close "$issue"
+          fi
