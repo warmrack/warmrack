@@ -219,7 +219,7 @@ jobs:
               fail "A machine didn't come back well with $VERSION, so no other machine gets it. Fix it and release again: $now"
             fi
             if jq -e --arg v "$VERSION" '.version == $v and (.updating | not) and (.machines | keys) == [$v]' <<< "$now" > /dev/null; then
-              echo "✅ The gateway and all machines that answer run $VERSION ($(jq -r '"\(.machines | add) updated, \(.unreachable) unreachable"' <<< "$now"))" >> "$GITHUB_STEP_SUMMARY"
+              echo "✅ The gateway and all machines that answer run $VERSION" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
             sleep 15
