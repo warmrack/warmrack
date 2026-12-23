@@ -84,7 +84,7 @@ jobs:
           git config --global url.git@github.com:warmrack/.insteadOf https://github.com/warmrack/
           go_pkg=$(go mod download -json github.com/warmrack/go-pkg 2> /dev/null | jq -r .Dir)
           rm -f ~/.ssh/go-pkg
-          [ -d "$go_pkg" ] || fail "Couldn't download warmrack/go-pkg: check the GO_PKG_DEPLOY_KEY secret."
+          [ -d "$go_pkg" ] || fail "Couldn't download warmrack/go-pkg: check the GO_PKG_DEPLOY_KEY secret, and that warmrack/go-pkg has the version in go.mod."
           proto=$(sed -nE 's/^const Proto = ([0-9]+)$/\1/p' "$go_pkg/api/api.go")
           curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/manifest.json" -o ../latest.json
           was=$(jq -r .proto ../latest.json)
