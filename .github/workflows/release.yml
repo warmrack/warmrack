@@ -11,7 +11,7 @@ on:
         type: boolean
         default: false
       new_protocol:
-        description: This release changes the runner protocol, and I'll move the gateway and machines by hand
+        description: This release changes the runner protocol, and I'll move the service and machines by hand
         type: boolean
         default: false
       rehearsal_commit:
@@ -29,6 +29,7 @@ concurrency:
 
 env:
   SOURCE: git@github.com:warmrack/cli.git
+  GOPRIVATE: github.com/warmrack/*
 
 # The source is private and these logs are public: never print its code or its tests' output.
 jobs:
@@ -43,6 +44,7 @@ jobs:
         id: pick
         env:
           DEPLOY_KEY: ${{ secrets.OFFLOAD_DEPLOY_KEY }}
+          GO_PKG_KEY: ${{ secrets.GO_PKG_DEPLOY_KEY }}
           WANT: ${{ inputs.version }}
           NEW_PROTOCOL: ${{ inputs.new_protocol }}
           URGENT: ${{ inputs.urgent }}
@@ -77,7 +79,13 @@ jobs:
           elif [ "$(printf '%s\n' "$newest" "$version" | sort -V | tail -1)" != "$version" ]; then
             fail "$version is older than $newest, so nothing would install it."
           fi
-          proto=$(sed -nE 's/^const Proto = ([0-9]+)$/\1/p' internal/api/api.go)
+          (umask 077; printf '%s\n' "$GO_PKG_KEY" > ~/.ssh/go-pkg)
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/go-pkg -o IdentitiesOnly=yes"
+          git config --global url.git@github.com:warmrack/.insteadOf https://github.com/warmrack/
+          go_pkg=$(go mod download -json github.com/warmrack/go-pkg 2> /dev/null | jq -r .Dir)
+          rm -f ~/.ssh/go-pkg
+          [ -d "$go_pkg" ] || fail "Couldn't download warmrack/go-pkg: check the GO_PKG_DEPLOY_KEY secret, and that warmrack/go-pkg has the version in go.mod."
+          proto=$(sed -nE 's/^const Proto = ([0-9]+)$/\1/p' "$go_pkg/api/api.go")
           curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/manifest.json" -o ../latest.json
           was=$(jq -r .proto ../latest.json)
           [ -n "$proto" ] || fail "Couldn't read the protocol version from the source."
@@ -118,6 +126,20 @@ jobs:
         with:
           go-version-file: source/go.mod
           cache: false
+      - &modules
+        name: Download the modules
+        working-directory: source
+        env:
+          DEPLOY_KEY: ${{ secrets.GO_PKG_DEPLOY_KEY }}
+        run: |
+          (umask 077; printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/go-pkg)
+          trap 'rm -f ~/.ssh/go-pkg' EXIT
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/go-pkg -o IdentitiesOnly=yes"
+          git config --global url.git@github.com:warmrack/.insteadOf https://github.com/warmrack/
+          if ! go mod download > "$RUNNER_TEMP/modules" 2>&1; then
+            echo "❌ The modules couldn't be downloaded: check the GO_PKG_DEPLOY_KEY secret, and that warmrack/go-pkg has the version in go.mod" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
       - name: Vet and test
         working-directory: source
         run: |
@@ -125,7 +147,7 @@ jobs:
             echo "❌ go vet failed: run it locally, as its output stays private" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          if ! sudo env "PATH=$(dirname "$(command -v go)"):/usr/sbin:/usr/bin:/sbin:/bin" go test -timeout 25m ./... > "$RUNNER_TEMP/tests" 2>&1; then
+          if ! sudo env "PATH=$(dirname "$(command -v go)"):/usr/sbin:/usr/bin:/sbin:/bin" "GOMODCACHE=$(go env GOMODCACHE)" go test -timeout 25m ./... > "$RUNNER_TEMP/tests" 2>&1; then
             { echo "❌ Tests failed, and nothing was released:"; grep -oE '^ *--- FAIL: [A-Za-z0-9_]+|^panic: test timed out after [0-9a-z]+' "$RUNNER_TEMP/tests" | sort -u || true; } | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
@@ -143,6 +165,7 @@ jobs:
     steps:
       - *source
       - *go
+      - *modules
       - &build
         name: Build and sign
         working-directory: source
@@ -181,6 +204,7 @@ jobs:
     steps:
       - *source
       - *go
+      - *modules
       - *build
       - name: Encrypt the rehearsal bundle
         env:
@@ -208,7 +232,7 @@ jobs:
     env:
       VERSION: ${{ needs.check.outputs.version }}
     steps:
-      - name: Wait for the gateway and the machines
+      - name: Wait for the machines
         run: |
           fail() { echo "::error::$1"; echo "❌ $1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
           end=$((SECONDS + 90 * 60)) shown=
@@ -219,7 +243,7 @@ jobs:
               fail "A machine didn't come back well with $VERSION, so no other machine gets it. Fix it and release again: $now"
             fi
             if jq -e --arg v "$VERSION" '.version == $v and (.updating | not) and (.machines | keys) == [$v]' <<< "$now" > /dev/null; then
-              echo "✅ The gateway and all machines that answer run $VERSION" >> "$GITHUB_STEP_SUMMARY"
+              echo "✅ All machines that answer run $VERSION" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
             sleep 15
