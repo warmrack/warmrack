@@ -173,7 +173,7 @@ jobs:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           RELEASE_URGENT: ${{ inputs.urgent }}
         run: |
-          if ! scripts/release.sh "$VERSION" > "$RUNNER_TEMP/build" 2>&1; then
+          if ! (scripts/release.sh "$VERSION" || exit; for bin in dist/offload-*; do scripts/check-public.sh "$bin" || exit; done) > "$RUNNER_TEMP/build" 2>&1; then
             echo "❌ The build or signing failed, and nothing was released: run scripts/release.sh locally, as its output stays private" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
