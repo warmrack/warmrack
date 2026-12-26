@@ -1,9 +1,10 @@
 name: Outside check
 
-# Opens an issue, which GitHub emails to its assignee, when warmrack can't be reached from outside, and
-# closes it when it can. GitHub starts schedules hours late, so each run starts the next one, and the wait
-# timer of the environment "every-5-minutes" holds that one back without a runner. The schedule is only
-# there to start again after a run was lost.
+# Opens an issue, which GitHub emails to its assignee, when warmrack can't be reached from outside or its
+# monitoring stopped, and closes it when that is over. GitHub starts schedules hours late, so each run starts
+# the next one, and the wait timer of the environment "every-5-minutes" holds that one back without a runner.
+# The schedule is only there to start again after a run was lost. Monitoring tells the owner when nothing has
+# asked for its state for 2 hours, so that question comes last: a run that fails before it doesn't count.
 #
 # To test an outage: gh workflow run outside-check.yml -R warmrack/warmrack -f also=https://warmrack.dev/no-such-page
 # To stop: gh workflow disable outside-check.yml -R warmrack/warmrack
@@ -42,21 +43,34 @@ jobs:
         run: gh workflow run outside-check.yml
 
       - name: Check, and tell the owner once
-        env:
-          TITLE: warmrack can't be reached
         run: |
+          ask() { curl -fsSL -m 15 --retry 2 --retry-delay 45 --retry-all-errors "$@"; }
+          tell() { # an issue's title, and its text while something is wrong
+            export TITLE=$1
+            issue=$(gh api "repos/$GH_REPO/issues?creator=github-actions%5Bbot%5D&per_page=100" --jq 'map(select(.title == env.TITLE))[0].number // empty')
+            if [ -n "$2" ] && [ -z "$issue" ]; then
+              gh issue create --title "$TITLE" --assignee RestartFU --body "$2"
+            elif [ -z "$2" ] && [ -n "$issue" ]; then
+              gh issue close "$issue"
+            fi
+          }
+
           down=
           for address in https://api.warmrack.dev/api/public/release https://warmrack.dev ${ALSO:+"$ALSO"}; do
-            said=$(curl -fsSL -o /dev/null -m 15 --retry 2 --retry-delay 45 --retry-all-errors "$address" 2>&1) ||
-              down+="- $address: ${said##*$'\n'}"$'\n'
+            said=$(ask -o /dev/null "$address" 2>&1) || down+="- $address: ${said##*$'\n'}"$'\n'
           done
           echo "${down:-Everything answers}"
-          issue=$(gh api "repos/$GH_REPO/issues?creator=github-actions%5Bbot%5D&per_page=100" --jq 'map(select(.title == env.TITLE))[0].number // empty')
-          if [ -n "$down" ] && [ -z "$issue" ]; then
-            gh issue create --title "$TITLE" --assignee RestartFU --body "Three tries from GitHub's network failed:
+          text="Three tries from GitHub's network failed:
 
           $down
           This closes by itself when everything answers again."
-          elif [ -z "$down" ] && [ -n "$issue" ]; then
-            gh issue close "$issue"
+          tell "warmrack can't be reached" "${down:+$text}"
+
+          case $down in *https://api.warmrack.dev/*) exit ;; esac
+          text="Warmrack answers, but the outside check couldn't confirm that monitoring is working. Alerts may be missing.
+
+          This closes by itself when monitoring works again."
+          if said=$(ask https://api.warmrack.dev/api/public/monitoring) && jq -e '.ok == true' <<<"$said" >/dev/null; then
+            text=
           fi
+          tell "warmrack's monitoring is down" "$text"
