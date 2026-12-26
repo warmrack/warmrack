@@ -4,7 +4,12 @@ Run your coding agent's builds and tests on warm machines: **https://warmrack.de
 
 ```
 curl -fsSL https://warmrack.dev/install.sh | sh
-warmrack login --key wr_…      # from https://warmrack.dev/app/keys
+```
+
+If you still need to sign in, create a key under [API keys](https://warmrack.dev/app/keys).
+Run `warmrack login --key -` and paste the key at the prompt to keep it out of your shell history.
+
+```
 warmrack status
 warmrack setup agent           # skill and guard hook for Claude Code
 warmrack run -- cargo test
